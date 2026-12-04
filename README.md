@@ -250,3 +250,7 @@ built upon. CC BY 4.0 is also the licence selected for the arXiv submissions.
 <div align="center">
 Built by <a href="https://github.com/vladimirrott">Vladimir Rotariu</a>. · Ideas, war stories — <a href="https://github.com/loopgepa/whystuck/discussions">come say hi</a>.
 </div>
+
+<div align="center">
+To cite this project: Rotariu, V. (2026). <em>WhyStuck</em> [Computer software]. <a href="https://github.com/loopgepa/whystuck">https://github.com/loopgepa/whystuck</a>
+</div>
