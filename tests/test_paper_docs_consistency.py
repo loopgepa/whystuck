@@ -1352,12 +1352,16 @@ def _paper_source_paths(slug: str) -> list[str]:
     return [f"docs/papers/{slug}/main.tex", "docs/papers/shared"]
 
 
-def _last_source_month(slug: str) -> str | None:
+def _last_source_month(slug: str, root: Path = ROOT) -> str | None:
     """`YYYY-MM` of the newest change to this paper's sources, uncommitted edits included."""
     paths = _paper_source_paths(slug)
+    # `GIT_DIR` and its kin, which a git hook exports, would make every call below act on the
+    # repository that is running the hook instead of the one at `root`.
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
     dirty = subprocess.run(
         ["git", "status", "--porcelain", "--", *paths],
-        cwd=ROOT,
+        cwd=root,
+        env=env,
         capture_output=True,
         text=True,
     )
@@ -1367,9 +1371,28 @@ def _last_source_month(slug: str) -> str | None:
         # Being edited now, so now is when it was last revised. Without this the guard reads the
         # previous commit and lets the very edit that outdates the line pass.
         return _dt.date.today().strftime("%Y-%m")
+    shallow = subprocess.run(
+        ["git", "rev-parse", "--is-shallow-repository"],
+        cwd=root,
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    if shallow.returncode == 0 and shallow.stdout.strip() == "true":
+        # A depth-1 clone holds one commit, which `git log` reports as the last change to every
+        # file. Comparing against that compares against the day of the checkout, so the guard
+        # would fail every pull request once the title page's month had passed, whatever the
+        # papers said. It cannot date the sources here, so it refuses instead of guessing.
+        pytest.fail(
+            "this is a shallow clone, so git cannot say when the paper sources last changed. "
+            "Fetch the full history (`git fetch --unshallow`, or `fetch-depth: 0` in "
+            "actions/checkout)",
+            pytrace=False,
+        )
     logged = subprocess.run(
         ["git", "log", "-1", "--format=%cd", "--date=format:%Y-%m", "--", *paths],
-        cwd=ROOT,
+        cwd=root,
+        env=env,
         capture_output=True,
         text=True,
     )
@@ -1416,6 +1439,61 @@ def test_the_date_on_the_title_page_is_not_older_than_the_paper() -> None:
             f"{slug} says {stated_month} {stated_year} on its title page and its sources were "
             f"last revised {revised}"
         )
+
+
+_GIT_IDENTITY = {
+    "GIT_AUTHOR_NAME": "t",
+    "GIT_AUTHOR_EMAIL": "t@example.invalid",
+    "GIT_COMMITTER_NAME": "t",
+    "GIT_COMMITTER_EMAIL": "t@example.invalid",
+    "GIT_CONFIG_GLOBAL": os.devnull,
+    "GIT_CONFIG_SYSTEM": os.devnull,
+}
+
+
+def _scratch_git(cwd: Path, *args: str, when: str | None = None) -> None:
+    """Run git in a scratch repository. `GIT_DIR` and its kin are dropped first, because a hook
+    runs this suite with them set and every call would otherwise act on the real repository."""
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    env.update(_GIT_IDENTITY)
+    if when:
+        env["GIT_AUTHOR_DATE"] = env["GIT_COMMITTER_DATE"] = when
+    subprocess.run(["git", *args], cwd=cwd, env=env, check=True, capture_output=True)
+
+
+def _repo_with_old_paper_and_new_commit(tmp_path: Path) -> Path:
+    """Paper source last changed on 5 March 2025, newest commit (an unrelated file) on 5 April.
+
+    Dates this repository cannot have, so a test that read the real history instead would see it.
+    """
+    repo = tmp_path / "origin"
+    paper = repo / "docs/papers/p1-conditional-lever"
+    paper.mkdir(parents=True)
+    _scratch_git(tmp_path, "init", "-q", "-b", "main", str(repo))
+    (paper / "main.tex").write_text("\\date{November 2026}\n")
+    _scratch_git(repo, "add", ".")
+    _scratch_git(repo, "commit", "-q", "-m", "paper", when="2025-03-05T12:00:00+00:00")
+    (repo / "NOTES.md").write_text("later\n")
+    _scratch_git(repo, "add", ".")
+    _scratch_git(repo, "commit", "-q", "-m", "unrelated", when="2025-04-05T12:00:00+00:00")
+    return repo
+
+
+def test_full_history_dates_the_sources_by_their_last_real_change(tmp_path: Path) -> None:
+    repo = _repo_with_old_paper_and_new_commit(tmp_path)
+    assert _last_source_month("p1-conditional-lever", root=repo) == "2025-03"
+
+
+def test_a_shallow_clone_refuses_to_date_the_sources(tmp_path: Path) -> None:
+    """A depth-1 clone holds one commit, so `git log` dates every file to it. CI checked out that
+    way and read the day of the run as the day the papers were last revised: every pull request
+    opened after the title page's month failed, and none of those failures was about a paper.
+    """
+    repo = _repo_with_old_paper_and_new_commit(tmp_path)
+    shallow = tmp_path / "shallow"
+    _scratch_git(tmp_path, "clone", "-q", "--depth", "1", f"file://{repo}", str(shallow))
+    with pytest.raises(pytest.fail.Exception, match="shallow"):
+        _last_source_month("p1-conditional-lever", root=shallow)
 
 
 #: What counts as saying WHICH companion. Either the series note's own numbering, or a phrase
